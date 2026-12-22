@@ -1680,6 +1680,23 @@ def download_pdf_urls(urls: list[str], target_dir: Path, limit: int = 12) -> lis
     return downloaded
 
 
+def save_context_pdfs(uploads: Iterable[Any], target_dir: Path) -> tuple[list[Path], list[str]]:
+    """Write uploaded PDFs into target_dir; return (saved paths, rejected names)."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[Path] = []
+    rejected: list[str] = []
+    for upload in uploads:
+        data = upload.getvalue()
+        if not data.startswith(b"%PDF"):
+            rejected.append(upload.name)
+            continue
+        stem = safe_slug(Path(upload.name).stem, fallback="context")
+        path = target_dir / f"{stem}.pdf"
+        path.write_bytes(data)
+        saved.append(path)
+    return saved, rejected
+
+
 async def run_gpt_researcher(
     query: str,
     report_type: str,
