@@ -1586,6 +1586,7 @@ def create_researcher(
     settings: dict[str, Any],
     log_handler: Any | None = None,
     planned_queries: list[dict[str, str]] | None = None,
+    context_pdfs: list[Path] | None = None,
 ):
     from gpt_researcher import GPTResearcher
 
@@ -1599,7 +1600,7 @@ def create_researcher(
             "supporting-task metrics as results for the requested classification task. "
             "For each requested result without direct evidence, explicitly report the gap."
         )
-    return GPTResearcher(
+    researcher = GPTResearcher(
         query=query,
         report_type=report_type,
         config_path=None,
@@ -1607,7 +1608,12 @@ def create_researcher(
         role=role,
         log_handler=log_handler,
         preplanned_queries=planned_queries or [],
+        **({"report_source": "hybrid"} if context_pdfs else {}),
     )
+    if context_pdfs:
+        # DocumentLoader accepts a file list: read only the attached PDFs, not all of bib_pdf/.
+        researcher.cfg.doc_path = [str(path) for path in context_pdfs]
+    return researcher
 
 
 async def generate_research_plan(
@@ -1680,6 +1686,23 @@ def download_pdf_urls(urls: list[str], target_dir: Path, limit: int = 12) -> lis
     return downloaded
 
 
+def save_context_pdfs(uploads: Iterable[Any], target_dir: Path) -> tuple[list[Path], list[str]]:
+    """Write uploaded PDFs into target_dir; return (saved paths, rejected names)."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[Path] = []
+    rejected: list[str] = []
+    for upload in uploads:
+        data = upload.getvalue()
+        if not data.startswith(b"%PDF"):
+            rejected.append(upload.name)
+            continue
+        stem = safe_slug(Path(upload.name).stem, fallback="context")
+        path = target_dir / f"{stem}.pdf"
+        path.write_bytes(data)
+        saved.append(path)
+    return saved, rejected
+
+
 async def run_gpt_researcher(
     query: str,
     report_type: str,
@@ -1687,6 +1710,7 @@ async def run_gpt_researcher(
     paths: RuntimePaths,
     log_handler: Any | None = None,
     planned_queries: list[dict[str, str]] | None = None,
+    context_pdfs: list[Path] | None = None,
 ) -> dict[str, Any]:
     require_runtime_modules(settings)
     configure_runtime_env(settings)
@@ -1699,8 +1723,17 @@ async def run_gpt_researcher(
         settings=settings,
         log_handler=log_handler,
         planned_queries=planned_queries,
+        context_pdfs=context_pdfs,
     )
-    research_result = await researcher.conduct_research()
+    try:
+        research_result = await researcher.conduct_research()
+    except ValueError as exc:
+        if context_pdfs and "Failed to load any documents" in str(exc):
+            raise RuntimeError(
+                "No text could be extracted from the attached PDFs (scanned images?). "
+                "Remove them or attach text-based copies."
+            ) from exc
+        raise
     report = await researcher.write_report()
     initial_report_issue = report_quality_issue(report)
     if initial_report_issue and log_handler:
@@ -2502,6 +2535,12 @@ with tab_search:
         "Prioritize PDFs, scholarly sources, and reproducible methods."
     )
     query = st.text_area("Deep search query", value=default_query, height=170)
+    context_uploads = st.file_uploader(
+        "Context PDFs (optional)",
+        type="pdf",
+        accept_multiple_files=True,
+        help="Read alongside web sources during Deep Search, and saved to this case's PDF library.",
+    )
     report_type = st.selectbox(
         "Report type",
         ["research_report", "detailed_report", "deep", "custom_report"],
@@ -2588,6 +2627,9 @@ with tab_search:
                 elif not planned_queries:
                     st.warning("Keep at least one planned query before starting research.")
                 else:
+                    context_pdfs, rejected_pdfs = save_context_pdfs(context_uploads or [], paths.bib_pdf)
+                    if rejected_pdfs:
+                        st.warning("Not valid PDFs, ignored: " + ", ".join(rejected_pdfs))
                     progress_box = st.empty()
                     capture = None
                     handler = StreamlitResearchLogHandler(progress_box=progress_box)
@@ -2604,6 +2646,7 @@ with tab_search:
                                 paths,
                                 log_handler=handler,
                                 planned_queries=planned_queries,
+                                context_pdfs=context_pdfs,
                             )
                         )
                         if capture:
